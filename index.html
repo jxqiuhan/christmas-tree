@@ -251,6 +251,8 @@
   </header>
 
   <canvas id="tree-canvas"></canvas>
+  <audio id="bgm-audio" loop preload="auto" playsinline webkit-playsinline></audio>
+  <audio id="chime-audio" preload="auto" playsinline webkit-playsinline></audio>
 
   <footer class="bottom-dock-wrap">
     <div id="hint-line" class="hint-line">拖动旋转 · 点击树身挂球 · 点树顶星星许愿</div>
@@ -292,6 +294,8 @@
       const btnMusic = document.getElementById('btn-music');
       const btnWish = document.getElementById('btn-wish');
       const btnEdit = document.getElementById('btn-edit');
+      const bgmAudio = document.getElementById('bgm-audio');
+      const chimeAudio = document.getElementById('chime-audio');
 
       const modal = document.getElementById('wish-modal');
       const inputTo = document.getElementById('input-to');
@@ -389,11 +393,9 @@
       let modeIdx = 0;
       let snowEnabled = true;
 
-      // ================= 纯 Web Audio 八音盒合成器 =================
-      let audioCtx = null;
+      // ================= 离线合成 WAV + HTML5 <audio> 八音盒（兼容微信 / iOS 静音键） =================
+      const SAMPLE_RATE = 16000;
       let musicPlaying = false;
-      let musicTimer = null;
-      let noteStep = 0;
 
       // 音名到频率 (Hz)
       const NOTE_FREQ = {
@@ -424,83 +426,166 @@
         ['G4', 0.5], ['G4', 0.5], ['A4', 1], ['D5', 1], ['B4', 1], ['C5', 3], [null, 1]
       ];
 
-      function ensureAudio() {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return null;
-        if (!audioCtx) audioCtx = new Ctx();
-        if (audioCtx.state === 'suspended') {
-          audioCtx.resume().catch(() => {});
+      function writeAscii(view, offset, str) {
+        for (let i = 0; i < str.length; i++) {
+          view.setUint8(offset + i, str.charCodeAt(i));
         }
-        return audioCtx;
       }
 
-      function playBell(freq, durationSec, volume) {
-        const ctxA = ensureAudio();
-        if (!ctxA || !freq) return;
-        const now = ctxA.currentTime;
+      function encodeWavDataUri(samples, sampleRate) {
+        const numSamples = samples.length;
+        const dataBytes = numSamples * 2;
+        const buffer = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buffer);
 
-        // 基音 + 泛音营造清脆八音盒音色
-        const osc1 = ctxA.createOscillator();
-        const osc2 = ctxA.createOscillator();
-        const gain = ctxA.createGain();
+        writeAscii(view, 0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeAscii(view, 8, 'WAVE');
+        writeAscii(view, 12, 'fmt ');
+        view.setUint32(16, 16, true);           // PCM chunk size
+        view.setUint16(20, 1, true);            // PCM format
+        view.setUint16(22, 1, true);            // Mono
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);            // Block align
+        view.setUint16(34, 16, true);           // Bits per sample
+        writeAscii(view, 36, 'data');
+        view.setUint32(40, dataBytes, true);
 
-        osc1.type = 'sine';
-        osc1.frequency.setValueAtTime(freq, now);
+        let pos = 44;
+        for (let i = 0; i < numSamples; i++) {
+          const s = Math.max(-1, Math.min(1, samples[i]));
+          view.setInt16(pos, s < 0 ? s * 32768 : s * 32767, true);
+          pos += 2;
+        }
 
-        osc2.type = 'triangle';
-        osc2.frequency.setValueAtTime(freq * 2, now);
-
-        const gain2 = ctxA.createGain();
-        gain2.gain.setValueAtTime(0.18, now);
-
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.linearRampToValueAtTime(volume, now + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
-
-        osc1.connect(gain);
-        osc2.connect(gain2);
-        gain2.connect(gain);
-        gain.connect(ctxA.destination);
-
-        osc1.start(now);
-        osc2.start(now);
-        osc1.stop(now + durationSec + 0.02);
-        osc2.stop(now + durationSec + 0.02);
+        const bytes = new Uint8Array(buffer);
+        const CHUNK = 0x8000;
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+        }
+        return 'data:audio/wav;base64,' + btoa(binary);
       }
+
+      function renderMusicBoxNote(samples, startSample, freq, ringSec, amp, wrapLoop) {
+        const len = samples.length;
+        const noteSamples = Math.floor(ringSec * SAMPLE_RATE);
+        const attackSamples = Math.max(1, Math.floor(0.008 * SAMPLE_RATE));
+        const w = 2 * Math.PI * freq;
+
+        for (let k = 0; k < noteSamples; k++) {
+          const t = k / SAMPLE_RATE;
+          const attack = k < attackSamples ? k / attackSamples : 1;
+          const decay = Math.exp(-t * 3.8);
+          const tine = Math.sin(5.2 * w * t) * Math.exp(-t * 28) * 0.14;
+          const wave =
+            0.68 * Math.sin(w * t) +
+            0.22 * Math.sin(2 * w * t) +
+            0.10 * Math.sin(3 * w * t) +
+            tine;
+          const idx = startSample + k;
+          if (wrapLoop) {
+            samples[idx % len] += wave * attack * decay * amp;
+          } else if (idx < len) {
+            samples[idx] += wave * attack * decay * amp;
+          }
+        }
+      }
+
+      function normalizeSamples(samples, targetPeak) {
+        let peak = 0;
+        for (let i = 0; i < samples.length; i++) {
+          const a = Math.abs(samples[i]);
+          if (a > peak) peak = a;
+        }
+        if (peak > 0) {
+          const scale = targetPeak / peak;
+          for (let i = 0; i < samples.length; i++) {
+            samples[i] *= scale;
+          }
+        }
+      }
+
+      function buildMelodyWav() {
+        const beatSec = 0.31;
+        let totalBeats = 0;
+        for (let i = 0; i < MELODY.length; i++) totalBeats += MELODY[i][1];
+        const totalSamples = Math.round(totalBeats * beatSec * SAMPLE_RATE);
+        const samples = new Float32Array(totalSamples);
+
+        let curBeat = 0;
+        for (let i = 0; i < MELODY.length; i++) {
+          const [note, beats] = MELODY[i];
+          if (note && NOTE_FREQ[note]) {
+            const startSample = Math.round(curBeat * beatSec * SAMPLE_RATE);
+            const ringSec = Math.min(1.85, beats * beatSec * 1.45 + 0.45);
+            renderMusicBoxNote(samples, startSample, NOTE_FREQ[note], ringSec, 1, true);
+          }
+          curBeat += beats;
+        }
+
+        normalizeSamples(samples, 0.62);
+        return encodeWavDataUri(samples, SAMPLE_RATE);
+      }
+
+      function buildChimeWav() {
+        const totalSamples = Math.round(0.68 * SAMPLE_RATE);
+        const samples = new Float32Array(totalSamples);
+        const notes = ['C5', 'E5', 'G5', 'C6'];
+        for (let i = 0; i < notes.length; i++) {
+          const startSample = Math.round(i * 0.055 * SAMPLE_RATE);
+          renderMusicBoxNote(samples, startSample, NOTE_FREQ[notes[i]], 0.48, 0.85, false);
+        }
+        normalizeSamples(samples, 0.55);
+        return encodeWavDataUri(samples, SAMPLE_RATE);
+      }
+
+      function initAudioAssets() {
+        try {
+          bgmAudio.src = buildMelodyWav();
+          bgmAudio.volume = 0.85;
+          chimeAudio.src = buildChimeWav();
+          chimeAudio.volume = 0.65;
+        } catch (e) {}
+      }
+      initAudioAssets();
 
       function playSparkleChime() {
-        if (!audioCtx || audioCtx.state !== 'running') return;
-        const notes = ['C5', 'E5', 'G5', 'C6'];
-        notes.forEach((n, idx) => {
-          setTimeout(() => playBell(NOTE_FREQ[n], 0.45, 0.07), idx * 55);
-        });
-      }
-
-      function scheduleNextNote() {
-        if (!musicPlaying) return;
-        const [note, beats] = MELODY[noteStep % MELODY.length];
-        noteStep = (noteStep + 1) % MELODY.length;
-        const beatMs = 310;
-        if (note && NOTE_FREQ[note]) {
-          playBell(NOTE_FREQ[note], Math.min(1.6, beats * 0.45 + 0.35), 0.11);
-        }
-        musicTimer = setTimeout(scheduleNextNote, beats * beatMs);
+        if (!musicPlaying || !chimeAudio.src) return;
+        try {
+          chimeAudio.currentTime = 0;
+          const p = chimeAudio.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
       }
 
       function toggleMusic() {
-        ensureAudio();
-        musicPlaying = !musicPlaying;
-        if (musicPlaying) {
+        if (!musicPlaying) {
+          if (!bgmAudio.src) initAudioAssets();
+          musicPlaying = true;
           btnMusic.textContent = '🎵 八音盒';
           btnMusic.classList.add('active');
-          scheduleNextNote();
+          try {
+            const p = bgmAudio.play();
+            if (p && typeof p.catch === 'function') {
+              p.catch(() => {
+                musicPlaying = false;
+                btnMusic.textContent = '🔇 八音盒';
+                btnMusic.classList.remove('active');
+                hintEl.textContent = '请再点一次「八音盒」开启声音 🎵';
+              });
+            }
+          } catch (e) {
+            musicPlaying = false;
+            btnMusic.textContent = '🔇 八音盒';
+            btnMusic.classList.remove('active');
+          }
         } else {
+          musicPlaying = false;
+          bgmAudio.pause();
           btnMusic.textContent = '🔇 八音盒';
           btnMusic.classList.remove('active');
-          if (musicTimer) {
-            clearTimeout(musicTimer);
-            musicTimer = null;
-          }
         }
       }
 
@@ -735,7 +820,6 @@
       btnMusic.addEventListener('click', toggleMusic);
 
       btnWish.addEventListener('click', () => {
-        ensureAudio();
         triggerWishWave();
       });
 
@@ -814,7 +898,6 @@
           const sinA = Math.sin(angleY);
           const starProj = project(0, TREE_TOP_Y - 14, 0, cosA, sinA, cx, cy);
           if (Math.hypot(clickX - starProj.sx, clickY - starProj.sy) < 30 * fitScale) {
-            ensureAudio();
             triggerWishWave();
             return;
           }
@@ -841,10 +924,7 @@
                 bornAt: performance.now()
               });
               spawnBurst(localX, worldY, localZ, 16, THEMES[themeIdx].baubles[colorSlot]);
-              if (audioCtx && audioCtx.state === 'running') {
-                const bellScale = ['C5', 'D5', 'E5', 'G5', 'A5', 'C6'];
-                playBell(NOTE_FREQ[bellScale[userOrnaments.length % bellScale.length]], 0.5, 0.08);
-              }
+              playSparkleChime();
               updateHintText();
             }
           }
